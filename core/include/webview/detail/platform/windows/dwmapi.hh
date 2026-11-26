@@ -45,6 +45,8 @@ namespace detail {
 namespace dwmapi_symbols {
 
 typedef enum {
+  // Hides the window from the screen while it stays shown (Windows 8+)
+  DWMWA_CLOAK = 13,
   // This undocumented value is used instead of DWMWA_USE_IMMERSIVE_DARK_MODE
   // on Windows 10 older than build 19041 (2004/20H1).
   DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_V10_0_19041 = 19,

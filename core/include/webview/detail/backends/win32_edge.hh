@@ -313,7 +313,19 @@ class win32_edge_engine : public engine_base {
 public:
   win32_edge_engine(bool debug, void *window) : engine_base{!window} {
     window_init(window);
-    window_settings(debug);
+    try {
+      window_settings(debug);
+    } catch (...) {
+      // A window shown before WebView2 was ready (early_window) mustn't outlive a failed start:
+      // destroyed without the wndproc, so its WM_DESTROY posts no quit message
+      if (m_is_window_shown && m_window && owns_window()) {
+        SetWindowLongPtrW(m_window, GWLP_WNDPROC,
+                          reinterpret_cast<LONG_PTR>(&DefWindowProcW));
+        DestroyWindow(m_window);
+        m_window = nullptr;
+      }
+      throw;
+    }
     dispatch_size_default();
   }
 
@@ -519,6 +531,15 @@ private:
     }
 
     HINSTANCE hInstance = GetModuleHandle(nullptr);
+    // The window shown before WebView2 is ready (early_window): its background paints the window
+    // and the widget until WebView2 draws
+    const auto &early = early_window();
+    HBRUSH early_background =
+        owns_window() && early.show && early.has_background
+            ? CreateSolidBrush(RGB((early.background >> 16) & 0xff,
+                                   (early.background >> 8) & 0xff,
+                                   early.background & 0xff))
+            : nullptr;
 
     if (owns_window()) {
       m_com_init = {COINIT_APARTMENTTHREADED};
@@ -535,6 +556,7 @@ private:
       wc.hInstance = hInstance;
       wc.lpszClassName = L"webview";
       wc.hIcon = icon;
+      wc.hbrBackground = early_background;
       wc.lpfnWndProc = (WNDPROC)(+[](HWND hwnd, UINT msg, WPARAM wp,
                                      LPARAM lp) -> LRESULT {
         win32_edge_engine *w{};
@@ -624,6 +646,21 @@ private:
       on_window_created();
 
       m_dpi = get_window_dpi(m_window);
+      if (early.show) {
+        // Shown now, as the app will look, while WebView2 starts (embed). Cloaked while it's shown
+        // and paints its background: Windows' open animation would otherwise fade in the window's
+        // unpainted (white) surface
+        set_cloaked(m_window, true);
+        if (!early.title.empty()) {
+          SetWindowTextW(m_window, widen_string(early.title).c_str());
+        }
+        if (early.width > 0 && early.height > 0) {
+          set_size(early.width, early.height, WEBVIEW_HINT_NONE);
+        } else {
+          window_show();
+        }
+        set_cloaked(m_window, false);
+      }
     } else {
       m_window = IsWindow(static_cast<HWND>(window))
                      ? static_cast<HWND>(window)
@@ -635,6 +672,7 @@ private:
     widget_wc.cbSize = sizeof(WNDCLASSEX);
     widget_wc.hInstance = hInstance;
     widget_wc.lpszClassName = L"webview_widget";
+    widget_wc.hbrBackground = early_background;
     widget_wc.lpfnWndProc = (WNDPROC)(+[](HWND hwnd, UINT msg, WPARAM wp,
                                           LPARAM lp) -> LRESULT {
       win32_edge_engine *w{};
@@ -672,6 +710,9 @@ private:
     if (!m_widget) {
       throw exception{WEBVIEW_ERROR_INVALID_STATE, "Widget window is null"};
     }
+    // An early window (early_window) already has its size, and no WM_SIZE comes to give it to the
+    // widget
+    resize_widget();
 
     // Create a message-only window for internal messaging.
     WNDCLASSEXW message_wc{};
@@ -806,6 +847,22 @@ private:
     add_init_script("function(message) {\n\
   return window.chrome.webview.postMessage(message);\n\
 }");
+    // The early window's background is WebView2's too until the page paints: no white between
+    const auto &early = early_window();
+    if (owns_window() && early.show && early.has_background) {
+      ICoreWebView2Controller2 *controller2 = nullptr;
+      if (SUCCEEDED(m_controller->QueryInterface(
+              mswebview2::IID_ICoreWebView2Controller2,
+              reinterpret_cast<void **>(&controller2))) &&
+          controller2) {
+        COREWEBVIEW2_COLOR color{
+            0xff, static_cast<BYTE>((early.background >> 16) & 0xff),
+            static_cast<BYTE>((early.background >> 8) & 0xff),
+            static_cast<BYTE>(early.background & 0xff)};
+        controller2->put_DefaultBackgroundColor(color);
+        controller2->Release();
+      }
+    }
     resize_webview();
     m_controller->put_IsVisible(TRUE);
     ShowWindow(m_widget, SW_SHOW);
@@ -814,6 +871,14 @@ private:
       focus_webview();
     }
     return {};
+  }
+
+  static void set_cloaked(HWND window, bool cloaked) {
+    static native_library dwmapi{L"dwmapi.dll"};
+    if (auto fn = dwmapi.get(dwmapi_symbols::DwmSetWindowAttribute)) {
+      BOOL value{cloaked ? TRUE : FALSE};
+      fn(window, dwmapi_symbols::DWMWA_CLOAK, &value, sizeof(value));
+    }
   }
 
   void resize_widget() {

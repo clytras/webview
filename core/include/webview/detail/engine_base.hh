@@ -55,6 +55,28 @@ inline configure_hook_t &configure_hook() {
   return hook;
 }
 
+// The window shown before the browser engine is ready, as the app will look, set by the embedding
+// app before it creates a webview. Off by default: the window shows at the first set_size, as
+// upstream's does.
+// - Windows: WebView2's environment and controller are created asynchronously, and the window
+//   waited for them hidden (0.6-0.8 s on a cold start). With `show`, the window appears as it's
+//   created, with `title`, `width` x `height` (DPI-independent, as set_size; 0 keeps upstream's
+//   default size) and `background` (0xRRGGBB) for the window and WebView2's default background, so
+//   nothing white shows before the page paints. A failed start destroys it before it throws.
+// - macOS and Linux: not used (their web views are created synchronously).
+struct early_window_t {
+  bool show{};
+  std::string title;
+  int width{};
+  int height{};
+  bool has_background{};
+  unsigned int background{};
+};
+inline early_window_t &early_window() {
+  static early_window_t options;
+  return options;
+}
+
 namespace detail {
 
 class engine_base {
