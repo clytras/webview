@@ -102,7 +102,32 @@ public:
   gtk_webkit_engine(bool debug, void *window) : engine_base{!window} {
     window_init(window);
     window_settings(debug);
-    dispatch_size_default();
+    // The app's frame (early_window): size, place and maximized set before the window is shown,
+    // shown now, and no default size follows
+    const auto &early = early_window();
+    if (owns_window() && early.has_frame && early.frame_width > 0 &&
+        early.frame_height > 0) {
+      gtk_window_set_default_size(GTK_WINDOW(m_window), early.frame_width,
+                                  early.frame_height);
+#if GTK_MAJOR_VERSION < 4
+      if (early.has_position) {
+        gtk_window_move(GTK_WINDOW(m_window), early.frame_x, early.frame_y);
+      }
+#endif
+      if (early.maximized) {
+        // Wayland takes it before the window is shown. An X11 window manager (Mutter) drops a
+        // maximize asked before it manages the window, so it's asked again at the first map
+        gtk_window_maximize(GTK_WINDOW(m_window));
+#if GTK_MAJOR_VERSION < 4
+        g_signal_connect(G_OBJECT(m_window), "map-event",
+                         G_CALLBACK(maximize_at_first_map), nullptr);
+#endif
+      }
+      set_default_size_guard(true);
+      window_show();
+    } else {
+      dispatch_size_default();
+    }
   }
 
   gtk_webkit_engine(const gtk_webkit_engine &) = delete;
@@ -317,6 +342,14 @@ private:
                                                                   true);
       webkit_settings_set_enable_developer_extras(settings, true);
     }
+  }
+
+  static gboolean maximize_at_first_map(GtkWidget *window, GdkEvent *,
+                                        gpointer) {
+    g_signal_handlers_disconnect_by_func(
+        window, reinterpret_cast<gpointer>(maximize_at_first_map), nullptr);
+    gtk_window_maximize(GTK_WINDOW(window));
+    return FALSE;
   }
 
   noresult window_show() {

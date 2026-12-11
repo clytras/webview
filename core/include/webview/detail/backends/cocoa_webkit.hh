@@ -518,6 +518,11 @@ private:
     set_up_widget();
     NSWindow_set_contentView(m_window, m_widget);
     if (owns_window()) {
+      // Zoomed before it's ordered front, so the first frame is the zoomed one
+      const auto &early = early_window();
+      if (early.has_frame && early.maximized) {
+        NSWindow_zoom(m_window);
+      }
       NSWindow_makeKeyAndOrderFront(m_window);
     }
   }
@@ -583,6 +588,22 @@ private:
     m_window_delegate = create_window_delegate();
     set_associated_webview(m_window_delegate, this);
     NSWindow_set_delegate(m_window, m_window_delegate);
+    // The app's frame (early_window): the window has its place and size before it's ordered
+    // front, resizable as set_size makes it, and no default size or centring follows
+    const auto &early = early_window();
+    if (early.has_frame && early.frame_width > 0 && early.frame_height > 0) {
+      NSWindow_set_styleMask(
+          m_window, static_cast<NSWindowStyleMask>(
+                        NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                        NSWindowStyleMaskMiniaturizable |
+                        NSWindowStyleMaskResizable));
+      NSWindow_setFrame(m_window,
+                        NSRectMake(early.frame_x, early.frame_y,
+                                   early.frame_width, early.frame_height),
+                        false, false);
+      m_is_window_shown = true;
+      set_default_size_guard(true);
+    }
     on_window_created();
   }
 

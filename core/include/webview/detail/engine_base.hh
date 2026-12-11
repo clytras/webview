@@ -64,6 +64,20 @@ inline configure_hook_t &configure_hook() {
 //   default size) and `background` (0xRRGGBB) for the window and WebView2's default background, so
 //   nothing white shows before the page paints. A failed start destroys it before it throws.
 // - macOS and Linux: not used (their web views are created synchronously).
+//
+// The window's frame (`has_frame`, every platform): the window is created where and as large as
+// the app says, so its first frame has that place and size, and the default size (and the
+// app's own set_size) aren't needed. The units are the platform's own:
+// - Windows: the window's outer rectangle in screen pixels (the app converts its logical units
+//   for the target monitor's DPI). The window is created there; with `show` it's shown at once
+//   (maximized when `maximized`), otherwise at the first set_size.
+// - macOS: the window's frame in points, AppKit's screen coordinates (bottom-left origin). Set
+//   before the window is ordered front; `maximized` zooms it.
+// - Linux (GTK): the content size in logical pixels (gtk_window_set_default_size) and, when
+//   `has_position`, the frame's top-left (gtk_window_move; X11 only, a Wayland compositor places
+//   the window itself). `maximized` maximizes it before it's shown, and again at its first map (an
+//   X11 window manager drops the first). The window is shown as the webview is created.
+// `width` and `height` above are ignored when `has_frame` is set.
 struct early_window_t {
   bool show{};
   std::string title;
@@ -71,6 +85,13 @@ struct early_window_t {
   int height{};
   bool has_background{};
   unsigned int background{};
+  bool has_frame{};
+  bool has_position{true};
+  int frame_x{};
+  int frame_y{};
+  int frame_width{};
+  int frame_height{};
+  bool maximized{};
 };
 inline early_window_t &early_window() {
   static early_window_t options;

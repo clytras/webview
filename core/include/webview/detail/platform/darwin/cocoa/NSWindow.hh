@@ -100,6 +100,10 @@ inline void NSWindow_set_title(id self, const std::string &title) {
                          title.c_str()));
 }
 
+inline void NSWindow_zoom(id self, id sender = nullptr) {
+  objc::msg_send<void>(self, objc::selector("zoom:"), sender);
+}
+
 inline void NSWindow_makeKeyAndOrderFront(id self, id sender = nullptr) {
   objc::msg_send<void>(self, objc::selector("makeKeyAndOrderFront:"), sender);
 }

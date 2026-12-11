@@ -638,8 +638,17 @@ private:
       });
       RegisterClassExW(&wc);
 
-      CreateWindowW(L"webview", L"", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
-                    CW_USEDEFAULT, 0, 0, nullptr, nullptr, hInstance, this);
+      // The app's frame (early_window): created where and as large as it was left, so the window
+      // never shows elsewhere first. Created on the target monitor, the window has that monitor's
+      // DPI from the start (per-monitor awareness), the DPI the app converted the rectangle for
+      const bool framed = early.has_frame && early.frame_width > 0 &&
+                          early.frame_height > 0;
+      CreateWindowW(L"webview", L"", WS_OVERLAPPEDWINDOW,
+                    framed ? early.frame_x : CW_USEDEFAULT,
+                    framed ? early.frame_y : CW_USEDEFAULT,
+                    framed ? early.frame_width : 0,
+                    framed ? early.frame_height : 0, nullptr, nullptr,
+                    hInstance, this);
       if (!m_window) {
         throw exception{WEBVIEW_ERROR_INVALID_STATE, "Window is null"};
       }
@@ -654,7 +663,15 @@ private:
         if (!early.title.empty()) {
           SetWindowTextW(m_window, widen_string(early.title).c_str());
         }
-        if (early.width > 0 && early.height > 0) {
+        if (framed) {
+          // Its size is the frame's: no default size follows
+          ShowWindow(m_window,
+                     early.maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
+          UpdateWindow(m_window);
+          SetFocus(m_window);
+          m_is_window_shown = true;
+          set_default_size_guard(true);
+        } else if (early.width > 0 && early.height > 0) {
           set_size(early.width, early.height, WEBVIEW_HINT_NONE);
         } else {
           window_show();
