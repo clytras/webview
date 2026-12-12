@@ -293,6 +293,64 @@ TEST_CASE("Ensure that JS code can call native code and vice versa") {
   browser.run();
 }
 
+TEST_CASE("The new window hook opens a window linked to the page") {
+  std::string asked;
+  std::string result;
+  int created{};
+  int closed{};
+  bool closed_by_user{true};
+  webview::new_window_hook() = [&](const std::string &url,
+                                   webview::new_window_t &window) {
+    asked = url;
+    window.title = "Second";
+    window.has_frame = true;
+    window.frame_x = 100;
+    window.frame_y = 100;
+    window.frame_width = 320;
+    window.frame_height = 240;
+    window.on_created = [&](void *native) { created += native ? 1 : 0; };
+    window.on_closed = [&](bool by_user) {
+      ++closed;
+      closed_by_user = by_user;
+    };
+    return webview::new_window_action::open;
+  };
+  {
+    webview::webview w(false, nullptr);
+    w.bind("report", [&](const std::string &req) -> std::string {
+      result = req;
+      // The run loop goes on without the second window
+      w.terminate();
+      return "";
+    });
+    w.set_html(R"html(<script>
+  const child = window.open('about:blank#second');
+  const linked = !!child && child.opener === window;
+  const bound = !!child && typeof child.report;
+  if (child) child.document.title = 'Drawn by the opener';
+  setTimeout(() => child.close(), 200);
+  const timer = setInterval(() => {
+    if (!child.closed) return;
+    clearInterval(timer);
+    setTimeout(() => window.report(linked, bound), 200);
+  }, 50);
+</script>)html");
+    w.run();
+  }
+  webview::new_window_hook() = nullptr;
+  // NSURL escapes the number sign of an address like this one
+  REQUIRE(asked.find("second") != std::string::npos);
+#ifdef WEBVIEW_PLATFORM_LINUX
+  // WebKitGTK shares the opener's scripts, and an address without a host can't be kept from them
+  REQUIRE(result == "[true,\"function\"]");
+#else
+  REQUIRE(result == "[true,\"undefined\"]");
+#endif
+  REQUIRE(created == 1);
+  REQUIRE(closed == 1);
+  REQUIRE(!closed_by_user);
+}
+
 #define ASSERT_WEBVIEW_FAILED(expr) REQUIRE(WEBVIEW_FAILED(expr))
 
 TEST_CASE("Bad C API usage without crash") {

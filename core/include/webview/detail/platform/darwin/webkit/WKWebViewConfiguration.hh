@@ -47,6 +47,12 @@ inline id WKWebViewConfiguration_get_userContentController(id self) {
   return objc::msg_send<id>(self, objc::selector("userContentController"));
 }
 
+inline void WKWebViewConfiguration_set_userContentController(id self,
+                                                             id controller) {
+  objc::msg_send<void>(self, objc::selector("setUserContentController:"),
+                       controller);
+}
+
 inline id WKWebViewConfiguration_get_preferences(id self) {
   return objc::msg_send<id>(self, objc::selector("preferences"));
 }

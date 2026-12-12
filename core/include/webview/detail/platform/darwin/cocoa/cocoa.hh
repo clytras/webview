@@ -35,6 +35,7 @@
 // IWYU pragma: begin_exports
 #include "NSApplication.hh"
 #include "NSBundle.hh"
+#include "NSColor.hh"
 #include "NSEvent.hh"
 #include "NSInvocation.hh"
 #include "NSMethodSignature.hh"

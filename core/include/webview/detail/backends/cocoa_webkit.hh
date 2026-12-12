@@ -86,6 +86,262 @@ namespace cocoa_webkit {
 using namespace cocoa;
 using namespace webkit;
 
+// Asks the user for the files of a page's file input (WKUIDelegate).
+inline void run_open_panel(id parameters, id completion_handler) {
+  auto allows_multiple_selection{
+      WKOpenPanelParameters_get_allowsMultipleSelection(parameters)};
+  auto allows_directories{
+      WKOpenPanelParameters_get_allowsDirectories(parameters)};
+
+  // Show a panel for selecting files.
+  auto panel{NSOpenPanel_openPanel()};
+  NSOpenPanel_set_canChooseFiles(panel, true);
+  NSOpenPanel_set_canChooseDirectories(panel, allows_directories);
+  NSOpenPanel_set_allowsMultipleSelection(panel, allows_multiple_selection);
+  auto modal_response{NSSavePanel_runModal(panel)};
+
+  // Get the URLs for the selected files. If the modal was canceled
+  // then we pass null to the completion handler to signify
+  // cancellation.
+  id urls{modal_response == NSModalResponseOK ? NSOpenPanel_get_URLs(panel)
+                                              : nullptr};
+
+  // Invoke the completion handler block.
+  auto sig{NSMethodSignature_signatureWithObjCTypes("v@?@")};
+  auto invocation{NSInvocation_invocationWithMethodSignature(sig)};
+  NSInvocation_set_target(invocation, completion_handler);
+  NSInvocation_setArgument(invocation, &urls, 1);
+  NSInvocation_invoke(invocation);
+}
+
+// A window the page opened (new_window_hook): a top-level window with a web view made from the
+// configuration WebKit hands over, which is what keeps the link between the two documents. It lives
+// from create() until the native window is closed.
+class cocoa_second_window
+    : public std::enable_shared_from_this<cocoa_second_window> {
+public:
+  cocoa_second_window(const new_window_t &options, bool debug,
+                      std::function<void()> on_gone)
+      : m_options(options), m_debug(debug), m_on_gone(on_gone) {}
+
+  virtual ~cocoa_second_window() = default;
+  cocoa_second_window(const cocoa_second_window &other) = delete;
+  cocoa_second_window &operator=(const cocoa_second_window &other) = delete;
+  cocoa_second_window(cocoa_second_window &&other) = delete;
+  cocoa_second_window &operator=(cocoa_second_window &&other) = delete;
+
+  // Creates and shows the window. The result is its web view, for WebKit to load the page into.
+  id create(id config, id opener) {
+    objc::autoreleasepool arp;
+    m_self = shared_from_this();
+    m_window = objc::retain(NSWindow_withContentRect(
+        NSRectMake(0, 0, 640, 480),
+        static_cast<NSWindowStyleMask>(
+            NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+            NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable),
+        NSBackingStoreBuffered, false));
+    NSWindow_set_releasedWhenClosed(m_window, false);
+    // A window of its own also where the system is set to open new windows as tabs
+    NSWindow_set_tabbingMode(m_window, NSWindowTabbingModeDisallowed);
+    NSWindow_set_title(m_window, m_options.title);
+    if (m_options.has_frame && m_options.frame_width > 0 &&
+        m_options.frame_height > 0) {
+      NSWindow_setFrame(m_window,
+                        NSRectMake(m_options.frame_x, m_options.frame_y,
+                                   m_options.frame_width,
+                                   m_options.frame_height),
+                        false, false);
+    }
+    if (!m_options.has_frame || !m_options.has_position) {
+      NSWindow_center(m_window);
+    }
+    m_delegate = create_delegate();
+    objc_setAssociatedObject(m_delegate, associated_key(),
+                             NSValue_valueWithPointer(this),
+                             OBJC_ASSOCIATION_RETAIN);
+    NSWindow_set_delegate(m_window, m_delegate);
+
+    // The configuration is the opener's, with its message handler and scripts: an empty content
+    // controller leaves this document without them
+    auto manager{objc::autorelease(WKUserContentController_new())};
+    WKWebViewConfiguration_set_userContentController(config, manager);
+    m_webview =
+        objc::retain(WKWebView_withFrame(CGRectMake(0, 0, 0, 0), config));
+    NSView_set_autoresizingMask(m_webview,
+                                static_cast<NSAutoresizingMaskOptions>(
+                                    NSViewWidthSizable | NSViewMaxXMargin |
+                                    NSViewHeightSizable | NSViewMaxYMargin));
+    WKWebView_set_UIDelegate(m_webview, m_delegate);
+    if (m_debug) {
+      WKWebView_set_inspectable(m_webview, true);
+    }
+    if (m_options.has_background) {
+      const auto part = [this](unsigned int shift) {
+        return static_cast<CGFloat>((m_options.background >> shift) & 0xff) /
+               255;
+      };
+      // The web view shows the window's colour until its document paints one
+      NSWindow_set_backgroundColor(
+          m_window, NSColor_colorWithSRGB(part(16), part(8), part(0), 1));
+      NSObject_setValue_forKey(
+          m_webview, NSNumber_numberWithBool(false),
+          NSString_stringWithUTF8String("drawsBackground"));
+    }
+    NSObject_addObserver_forKeyPath(m_webview, m_delegate, title_key());
+
+    // As the main window's: a view that holds the web view and the Web Inspector's pane
+    auto widget{NSView_withFrame(NSRectMake(0, 0, 0, 0))};
+    NSView_set_autoresizesSubviews(widget, true);
+    NSView_addSubview(widget, m_webview);
+    NSView_set_frame(m_webview, NSView_get_bounds(widget));
+    NSWindow_set_contentView(m_window, widget);
+    NSWindow_makeFirstResponder(m_window, m_webview);
+
+    if (m_options.on_created) {
+      m_options.on_created(m_window);
+    }
+    // Zoomed before it's ordered in, so its first frame is the zoomed one
+    if (m_options.maximized) {
+      NSWindow_zoom(m_window);
+    }
+    if (m_options.activate) {
+      NSWindow_makeKeyAndOrderFront(m_window);
+    } else {
+      NSWindow_orderWindow_relativeTo(m_window, NSWindowBelow,
+                                      NSWindow_get_windowNumber(opener));
+    }
+    return m_webview;
+  }
+
+  // Closes the window now, its document not asked.
+  void destroy() {
+    if (!m_window) {
+      return;
+    }
+    objc::autoreleasepool arp;
+    auto self = std::move(m_self);
+    if (m_options.on_closed) {
+      m_options.on_closed(m_closed_by_user);
+    }
+    auto window = m_window;
+    m_window = nullptr;
+    NSObject_removeObserver_forKeyPath(m_webview, m_delegate, title_key());
+    WKWebView_set_UIDelegate(m_webview, nullptr);
+    NSWindow_set_delegate(window, nullptr);
+    NSWindow_close(window);
+    NSWindow_set_contentView(window, nullptr);
+    objc::release(m_webview);
+    m_webview = nullptr;
+    objc::release(m_delegate);
+    m_delegate = nullptr;
+    objc::release(window);
+    m_on_gone();
+  }
+
+private:
+  static constexpr int64_t close_wait_ns = 1000000000;
+
+  static id title_key() { return NSString_stringWithUTF8String("title"); }
+
+  static const void *associated_key() noexcept {
+    static const char key{};
+    return &key;
+  }
+
+  static cocoa_second_window *get_associated(id object) {
+    cocoa_second_window *w{};
+    if (id value{objc_getAssociatedObject(object, associated_key())}) {
+      NSValue_getValue(value, &w, sizeof(w));
+    }
+    return w;
+  }
+
+  // One object for the window's and the web view's delegate, and the observer of the title.
+  static id create_delegate() {
+    constexpr auto class_name = "WebviewSecondWindowDelegate";
+    // Avoid crash due to registering same class twice
+    auto cls = objc_lookUpClass(class_name);
+    if (!cls) {
+      cls = objc_allocateClassPair(objc::get_class("NSObject"), class_name, 0);
+      class_addProtocol(cls, objc_getProtocol("NSWindowDelegate"));
+      class_addProtocol(cls, objc_getProtocol("WKUIDelegate"));
+      class_addMethod(cls, objc::selector("windowShouldClose:"),
+                      (IMP)(+[](id self, SEL, id) -> BOOL {
+                        get_associated(self)->ask_to_close();
+                        return NO;
+                      }),
+                      "c@:@");
+      class_addMethod(cls, objc::selector("webViewDidClose:"),
+                      (IMP)(+[](id self, SEL, id) {
+                        // Later: the web view isn't released inside its own call
+                        get_associated(self)->destroy_after(0);
+                      }),
+                      "v@:@");
+      class_addMethod(
+          cls,
+          objc::selector("webView:runOpenPanelWithParameters:initiatedByFrame:"
+                         "completionHandler:"),
+          (IMP)(+[](id, SEL, id, id parameters, id, id completion_handler) {
+            run_open_panel(parameters, completion_handler);
+          }),
+          "v@:@@@@");
+      class_addMethod(
+          cls,
+          objc::selector("observeValueForKeyPath:ofObject:change:context:"),
+          (IMP)(+[](id self, SEL, id, id, id, void *) {
+            get_associated(self)->on_title_changed();
+          }),
+          "v@:@@@^v");
+      objc_registerClassPair(cls);
+    }
+    return objc::Class_new(cls);
+  }
+
+  // The document closes itself, so its unload events run; one that doesn't answer is closed after
+  // the wait.
+  void ask_to_close() {
+    const bool is_asked = m_closed_by_user;
+    m_closed_by_user = true;
+    if (!is_asked) {
+      objc::autoreleasepool arp;
+      destroy_after(close_wait_ns);
+      WKWebView_evaluateJavaScript(
+          m_webview, NSString_stringWithUTF8String("window.close()"), nullptr);
+    }
+  }
+
+  void destroy_after(int64_t wait_ns) {
+    using weak_t = std::weak_ptr<cocoa_second_window>;
+    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, wait_ns),
+                     dispatch_get_main_queue(), new weak_t(shared_from_this()),
+                     (dispatch_function_t)([](void *arg) {
+                       std::unique_ptr<weak_t> weak{static_cast<weak_t *>(arg)};
+                       if (auto self = weak->lock()) {
+                         self->destroy();
+                       }
+                     }));
+  }
+
+  void on_title_changed() {
+    objc::autoreleasepool arp;
+    auto title{WKWebView_get_title(m_webview)};
+    const char *text{title ? NSString_get_UTF8String(title) : nullptr};
+    if (m_window && text && *text) {
+      NSWindow_set_title(m_window, text);
+    }
+  }
+
+  new_window_t m_options;
+  bool m_debug{};
+  std::function<void()> m_on_gone;
+  // Held while the native window exists
+  std::shared_ptr<cocoa_second_window> m_self;
+  id m_window{};
+  id m_webview{};
+  id m_delegate{};
+  bool m_closed_by_user{};
+};
+
 class cocoa_wkwebview_engine : public engine_base {
 public:
   cocoa_wkwebview_engine(bool debug, void *window)
@@ -102,6 +358,7 @@ public:
 
   virtual ~cocoa_wkwebview_engine() {
     objc::autoreleasepool arp;
+    close_second_windows();
     if (m_window) {
       if (m_webview) {
         if (auto ui_delegate{WKWebView_get_UIDelegate(m_webview)}) {
@@ -323,7 +580,10 @@ private:
   }
   static id create_webkit_ui_delegate() {
     objc::autoreleasepool arp;
-    constexpr auto class_name = "WebviewWKUIDelegate";
+    // Two classes, so that without the hook WebKit finds no method for new windows
+    const bool opens_windows = !!new_window_hook();
+    const auto *class_name =
+        opens_windows ? "WebviewWKUIDelegateNewWindows" : "WebviewWKUIDelegate";
     // Avoid crash due to registering same class twice
     auto cls = objc_lookUpClass(class_name);
     if (!cls) {
@@ -334,34 +594,20 @@ private:
           objc::selector("webView:runOpenPanelWithParameters:initiatedByFrame:"
                          "completionHandler:"),
           (IMP)(+[](id, SEL, id, id parameters, id, id completion_handler) {
-            auto allows_multiple_selection{
-                WKOpenPanelParameters_get_allowsMultipleSelection(parameters)};
-            auto allows_directories{
-                WKOpenPanelParameters_get_allowsDirectories(parameters)};
-
-            // Show a panel for selecting files.
-            auto panel{NSOpenPanel_openPanel()};
-            NSOpenPanel_set_canChooseFiles(panel, true);
-            NSOpenPanel_set_canChooseDirectories(panel, allows_directories);
-            NSOpenPanel_set_allowsMultipleSelection(panel,
-                                                    allows_multiple_selection);
-            auto modal_response{NSSavePanel_runModal(panel)};
-
-            // Get the URLs for the selected files. If the modal was canceled
-            // then we pass null to the completion handler to signify
-            // cancellation.
-            id urls{modal_response == NSModalResponseOK
-                        ? NSOpenPanel_get_URLs(panel)
-                        : nullptr};
-
-            // Invoke the completion handler block.
-            auto sig{NSMethodSignature_signatureWithObjCTypes("v@?@")};
-            auto invocation{NSInvocation_invocationWithMethodSignature(sig)};
-            NSInvocation_set_target(invocation, completion_handler);
-            NSInvocation_setArgument(invocation, &urls, 1);
-            NSInvocation_invoke(invocation);
+            run_open_panel(parameters, completion_handler);
           }),
           "v@:@@@@");
+      if (opens_windows) {
+        class_addMethod(
+            cls,
+            objc::selector("webView:createWebViewWithConfiguration:"
+                           "forNavigationAction:windowFeatures:"),
+            (IMP)(+[](id self, SEL, id, id config, id action, id) -> id {
+              auto w = get_associated_webview(self);
+              return w ? w->on_new_window_requested(config, action) : nullptr;
+            }),
+            "@@:@@@@");
+      }
       objc_registerClassPair(cls);
     }
     return objc::Class_new(cls);
@@ -437,7 +683,41 @@ private:
 
     window_init_proceed();
   }
+  id on_new_window_requested(id config, id action) {
+    objc::autoreleasepool arp;
+    const auto &hook = new_window_hook();
+    auto url{objc::msg_send<id>(
+        objc::msg_send<id>(action, objc::selector("request")),
+        objc::selector("URL"))};
+    const char *address{url ? NSString_get_UTF8String(objc::msg_send<id>(
+                                  url, objc::selector("absoluteString")))
+                            : nullptr};
+    if (!hook || !m_window) {
+      return nullptr;
+    }
+    new_window_t options;
+    // The platform's own answer is no window, the same as a refusal
+    if (hook(address ? address : "", options) != new_window_action::open) {
+      return nullptr;
+    }
+    auto id_ = ++m_last_second_window;
+    auto second =
+        std::make_shared<cocoa_second_window>(options, m_debug, [this, id_] {
+          m_second_windows.remove_if(
+              [id_](const second_window_t &s) { return s.first == id_; });
+        });
+    m_second_windows.emplace_back(id_, second);
+    return second->create(config, m_window);
+  }
+  // They go with the webview's own window.
+  void close_second_windows() {
+    const auto windows = m_second_windows;
+    for (const auto &second : windows) {
+      second.second->destroy();
+    }
+  }
   void on_window_will_close(id /*delegate*/, id /*window*/) {
+    close_second_windows();
     // Widget destroyed along with window.
     m_widget = nullptr;
     m_webview = nullptr;
@@ -446,6 +726,7 @@ private:
   }
   void window_settings(bool debug) {
     objc::autoreleasepool arp;
+    m_debug = debug;
 
     auto config{objc::autorelease(WKWebViewConfiguration_new())};
 
@@ -480,6 +761,13 @@ private:
 #else
 #error __has_builtin not supported by compiler
 #endif
+
+    if (new_window_hook()) {
+      // The page may open its window without a click
+      NSObject_setValue_forKey(preferences, yes_value,
+                               NSString_stringWithUTF8String(
+                                   "javaScriptCanOpenWindowsAutomatically"));
+    }
 
     if (auto &hook = configure_hook()) {
       hook(static_cast<void *>(config));
@@ -593,10 +881,10 @@ private:
     const auto &early = early_window();
     if (early.has_frame && early.frame_width > 0 && early.frame_height > 0) {
       NSWindow_set_styleMask(
-          m_window, static_cast<NSWindowStyleMask>(
-                        NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
-                        NSWindowStyleMaskMiniaturizable |
-                        NSWindowStyleMaskResizable));
+          m_window,
+          static_cast<NSWindowStyleMask>(
+              NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+              NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable));
       NSWindow_setFrame(m_window,
                         NSRectMake(early.frame_x, early.frame_y,
                                    early.frame_width, early.frame_height),
@@ -635,7 +923,12 @@ private:
   id m_widget{};
   id m_webview{};
   id m_manager{};
+  bool m_debug{};
   bool m_is_window_shown{};
+  using second_window_t =
+      std::pair<unsigned int, std::shared_ptr<cocoa_second_window>>;
+  std::list<second_window_t> m_second_windows;
+  unsigned int m_last_second_window{};
 };
 
 } // namespace cocoa_webkit

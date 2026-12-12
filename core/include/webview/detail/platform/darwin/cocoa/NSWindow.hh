@@ -44,6 +44,10 @@ namespace cocoa {
 
 enum NSBackingStoreType : NSUInteger { NSBackingStoreBuffered = 2 };
 
+enum NSWindowOrderingMode : NSInteger { NSWindowBelow = -1 };
+
+enum NSWindowTabbingMode : NSInteger { NSWindowTabbingModeDisallowed = 2 };
+
 enum NSWindowStyleMask : NSUInteger {
   NSWindowStyleMaskTitled = 1,
   NSWindowStyleMaskClosable = 2,
@@ -122,6 +126,33 @@ inline void NSWindow_set_delegate(id self, id delegate) {
 
 inline void NSWindow_center(id self) {
   objc::msg_send<void>(self, objc::selector("center"));
+}
+
+inline NSInteger NSWindow_get_windowNumber(id self) {
+  return objc::msg_send<NSInteger>(self, objc::selector("windowNumber"));
+}
+
+inline void NSWindow_orderWindow_relativeTo(id self, NSWindowOrderingMode place,
+                                            NSInteger other) {
+  objc::msg_send<void>(self, objc::selector("orderWindow:relativeTo:"), place,
+                       other);
+}
+
+inline void NSWindow_set_releasedWhenClosed(id self, bool released) {
+  objc::msg_send<void>(self, objc::selector("setReleasedWhenClosed:"),
+                       static_cast<BOOL>(released));
+}
+
+inline void NSWindow_set_backgroundColor(id self, id color) {
+  objc::msg_send<void>(self, objc::selector("setBackgroundColor:"), color);
+}
+
+inline void NSWindow_set_tabbingMode(id self, NSWindowTabbingMode mode) {
+  objc::msg_send<void>(self, objc::selector("setTabbingMode:"), mode);
+}
+
+inline void NSWindow_makeFirstResponder(id self, id responder) {
+  objc::msg_send<BOOL>(self, objc::selector("makeFirstResponder:"), responder);
 }
 
 inline void NSWindow_set_contentMinSize(id self, NSSize size) {

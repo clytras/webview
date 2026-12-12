@@ -42,6 +42,19 @@ inline void NSObject_setValue_forKey(id self, id value, id key) {
   objc::msg_send<void>(self, objc::selector("setValue:forKey:"), value, key);
 }
 
+inline void NSObject_addObserver_forKeyPath(id self, id observer, id key_path) {
+  // Without options the observer is told of changes only
+  objc::msg_send<void>(
+      self, objc::selector("addObserver:forKeyPath:options:context:"), observer,
+      key_path, NSUInteger{0}, static_cast<void *>(nullptr));
+}
+
+inline void NSObject_removeObserver_forKeyPath(id self, id observer,
+                                               id key_path) {
+  objc::msg_send<void>(self, objc::selector("removeObserver:forKeyPath:"),
+                       observer, key_path);
+}
+
 } // namespace cocoa
 } // namespace detail
 } // namespace webview

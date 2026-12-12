@@ -38,6 +38,11 @@ namespace webview {
 namespace detail {
 namespace webkit {
 
+inline id WKUserContentController_new() {
+  return objc::msg_send<id>(objc::get_class("WKUserContentController"),
+                            objc::selector("new"));
+}
+
 inline void WKUserContentController_addScriptMessageHandler(id self, id handler,
                                                             id name) {
   objc::msg_send<void>(self, objc::selector("addScriptMessageHandler:name:"),
