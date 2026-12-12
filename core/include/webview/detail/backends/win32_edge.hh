@@ -418,9 +418,10 @@ public:
     wc.cbSize = sizeof(WNDCLASSEX);
     wc.hInstance = instance;
     wc.lpszClassName = L"webview_second";
-    wc.hIcon = (HICON)LoadImage(instance, IDI_APPLICATION, IMAGE_ICON,
-                                GetSystemMetrics(SM_CXICON),
-                                GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR);
+    // Shared: loaded once, however many windows are opened
+    wc.hIcon = (HICON)LoadImage(
+        instance, IDI_APPLICATION, IMAGE_ICON, GetSystemMetrics(SM_CXICON),
+        GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR | LR_SHARED);
     wc.lpfnWndProc = &window_proc;
     RegisterClassExW(&wc);
 
@@ -603,6 +604,9 @@ private:
   void ask_to_close() {
     const bool is_asked = m_closed_by_user;
     m_closed_by_user = true;
+    if (!is_asked && m_options.on_close_requested) {
+      m_options.on_close_requested();
+    }
     if (!m_webview) {
       destroy();
       return;
@@ -1087,8 +1091,8 @@ private:
       // The app's frame (early_window): created where and as large as it was left, so the window
       // never shows elsewhere first. Created on the target monitor, the window has that monitor's
       // DPI from the start (per-monitor awareness), the DPI the app converted the rectangle for
-      const bool framed = early.has_frame && early.frame_width > 0 &&
-                          early.frame_height > 0;
+      const bool framed =
+          early.has_frame && early.frame_width > 0 && early.frame_height > 0;
       CreateWindowW(L"webview", L"", WS_OVERLAPPEDWINDOW,
                     framed ? early.frame_x : CW_USEDEFAULT,
                     framed ? early.frame_y : CW_USEDEFAULT,
@@ -1348,7 +1352,15 @@ private:
                                bool debug) {
     const auto &hook = new_window_hook();
     LPWSTR uri = nullptr;
-    if (!hook || FAILED(args->get_Uri(&uri)) || !uri) {
+    if (!hook) {
+      return;
+    }
+    // The webview's own window has gone, and a second one goes with it
+    if (!m_window) {
+      args->put_Handled(TRUE);
+      return;
+    }
+    if (FAILED(args->get_Uri(&uri)) || !uri) {
       return;
     }
     new_window_t options;

@@ -303,6 +303,9 @@ private:
     const bool is_asked = m_closed_by_user;
     m_closed_by_user = true;
     if (!is_asked) {
+      if (m_options.on_close_requested) {
+        m_options.on_close_requested();
+      }
       objc::autoreleasepool arp;
       destroy_after(close_wait_ns);
       WKWebView_evaluateJavaScript(

@@ -153,10 +153,9 @@ public:
     gtk_window_set_focus_on_map(window, m_options.activate);
 #endif
 
-    // WebKit makes it from the opener's configuration, with its settings and its content manager
-    // (also when it's given another): its message handler is there, and its scripts are kept out by
-    // the engine (block_user_scripts_at)
-    m_webview = webkit_web_view_new_with_related_view(opener);
+    // It has the opener's settings and its content manager: its message handler is there, and its
+    // scripts are kept out by the engine (block_user_scripts_at)
+    m_webview = webkitgtk_compat::web_view_new_with_related_view(opener);
     g_object_ref_sink(m_webview);
     if (m_options.has_background) {
       const auto part = [this](unsigned int shift) {
@@ -297,6 +296,9 @@ private:
     const bool is_asked = m_closed_by_user;
     m_closed_by_user = true;
     if (!is_asked) {
+      if (m_options.on_close_requested) {
+        m_options.on_close_requested();
+      }
       destroy_after(close_wait_ms);
       webkit_web_view_try_close(WEBKIT_WEB_VIEW(m_webview));
     }

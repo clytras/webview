@@ -108,8 +108,10 @@ inline early_window_t &early_window() {
 //
 // The second window:
 // - has the main one's settings (the developer tools, the clipboard, on Windows no status bar), and
-//   none of its bindings or init scripts (Linux: an address without a host, as about:blank, gets
-//   them, and every one has the bindings' raw message handler);
+//   none of its bindings or init scripts. Linux shares them, and keeps them from the address asked
+//   for only: a second document that goes elsewhere gets them, the page that opened it loses them
+//   when it loads at that same address, an address without a host (about:blank) always has them, and
+//   every one has the bindings' raw message handler;
 // - has no owner window: it's minimized, restored and raised on its own, and the webview's own window
 //   in none of these with it. Its title follows its document's;
 // - opens without a click too (macOS: javaScriptCanOpenWindowsAutomatically; Linux: the setting of
@@ -139,6 +141,9 @@ struct new_window_t {
   bool activate{true};
   // The native window (HWND, NSWindow*, GtkWidget*), created and not shown yet
   std::function<void(void *window)> on_created;
+  // The user asked to close this window. Called once, before its document is asked, and so up to a
+  // second before on_closed
+  std::function<void()> on_close_requested;
   // Called once when the window goes, whatever closed it. `by_user`: the user closed this window,
   // rather than its document, the page that opened it or the end of the webview's own window. The
   // native window is still valid

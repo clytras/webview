@@ -123,6 +123,20 @@ public:
   }
 #endif
 
+  // A web view in the opener's web process, for the "create" signal, with the opener's settings and
+  // content manager. WebKit gives it both before 6.0 (also when it's given another manager); 6.0 has
+  // no such function, and is told each.
+  static GtkWidget *web_view_new_with_related_view(WebKitWebView *opener) {
+#if GTK_MAJOR_VERSION >= 4
+    return GTK_WIDGET(g_object_new(
+        WEBKIT_TYPE_WEB_VIEW, "related-view", opener, "settings",
+        webkit_web_view_get_settings(opener), "user-content-manager",
+        webkit_web_view_get_user_content_manager(opener), nullptr));
+#else
+    return webkit_web_view_new_with_related_view(opener);
+#endif
+  }
+
   static void user_content_manager_register_script_message_handler(
       WebKitUserContentManager *manager, const gchar *name) {
 #if GTK_MAJOR_VERSION >= 4

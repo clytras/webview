@@ -297,6 +297,7 @@ TEST_CASE("The new window hook opens a window linked to the page") {
   std::string asked;
   std::string result;
   int created{};
+  int close_requested{};
   int closed{};
   bool closed_by_user{true};
   webview::new_window_hook() = [&](const std::string &url,
@@ -309,6 +310,7 @@ TEST_CASE("The new window hook opens a window linked to the page") {
     window.frame_width = 320;
     window.frame_height = 240;
     window.on_created = [&](void *native) { created += native ? 1 : 0; };
+    window.on_close_requested = [&] { ++close_requested; };
     window.on_closed = [&](bool by_user) {
       ++closed;
       closed_by_user = by_user;
@@ -347,6 +349,7 @@ TEST_CASE("The new window hook opens a window linked to the page") {
   REQUIRE(result == "[true,\"undefined\"]");
 #endif
   REQUIRE(created == 1);
+  REQUIRE(close_requested == 0);
   REQUIRE(closed == 1);
   REQUIRE(!closed_by_user);
 }
