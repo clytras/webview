@@ -97,7 +97,11 @@ public:
   webview2_com_handler(HWND hwnd, msg_cb_t msgCb, webview2_com_handler_cb_t cb)
       : m_window(hwnd), m_msgCb(msgCb), m_cb(cb) {}
 
-  virtual ~webview2_com_handler() = default;
+  virtual ~webview2_com_handler() {
+    if (m_environment) {
+      m_environment->Release();
+    }
+  }
   webview2_com_handler(const webview2_com_handler &other) = delete;
   webview2_com_handler &operator=(const webview2_com_handler &other) = delete;
   webview2_com_handler(webview2_com_handler &&other) = delete;
@@ -141,6 +145,11 @@ public:
     if (SUCCEEDED(res)) {
       res = env->CreateCoreWebView2Controller(m_window, this);
       if (SUCCEEDED(res)) {
+        env->AddRef();
+        if (m_environment) {
+          m_environment->Release();
+        }
+        m_environment = env;
         return S_OK;
       }
     }
@@ -194,6 +203,11 @@ public:
     return S_OK;
   }
 
+  // The environment the browser view was created in: a second window's has to be in the same one.
+  ICoreWebView2Environment *environment() const noexcept {
+    return m_environment;
+  }
+
   // Set the function that will perform the initiating logic for creating
   // the WebView2 environment.
   void set_attempt_handler(std::function<HRESULT()> attempt_handler) noexcept {
@@ -233,6 +247,7 @@ private:
   msg_cb_t m_msgCb;
   webview2_com_handler_cb_t m_cb;
   std::atomic<ULONG> m_ref_count{1};
+  ICoreWebView2Environment *m_environment{};
   std::function<HRESULT()> m_attempt_handler;
   unsigned int m_max_attempts = 60;
   unsigned int m_sleep_ms = 200;
@@ -309,6 +324,435 @@ private:
   std::wstring m_code;
 };
 
+// An event or completion handler of one interface that calls a function. Created with one
+// reference, the creator's.
+template <typename Handler, typename... Args>
+class webview2_callback : public Handler {
+public:
+  using callback_fn = std::function<HRESULT(Args...)>;
+
+  webview2_callback(REFIID iid, callback_fn cb) : m_iid(iid), m_cb{cb} {}
+
+  virtual ~webview2_callback() = default;
+  webview2_callback(const webview2_callback &other) = delete;
+  webview2_callback &operator=(const webview2_callback &other) = delete;
+  webview2_callback(webview2_callback &&other) = delete;
+  webview2_callback &operator=(webview2_callback &&other) = delete;
+
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++m_ref_count; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    if (m_ref_count > 1) {
+      return --m_ref_count;
+    }
+    delete this;
+    return 0;
+  }
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, LPVOID *ppv) override {
+    if (!ppv) {
+      return E_POINTER;
+    }
+    if (IsEqualIID(riid, m_iid)) {
+      *ppv = static_cast<Handler *>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+
+  HRESULT STDMETHODCALLTYPE Invoke(Args... args) override {
+    return m_cb(args...);
+  }
+
+private:
+  IID m_iid;
+  callback_fn m_cb;
+  std::atomic<ULONG> m_ref_count{1};
+};
+
+inline void set_window_cloaked(HWND window, bool cloaked) {
+  static native_library dwmapi{L"dwmapi.dll"};
+  if (auto fn = dwmapi.get(dwmapi_symbols::DwmSetWindowAttribute)) {
+    BOOL value{cloaked ? TRUE : FALSE};
+    fn(window, dwmapi_symbols::DWMWA_CLOAK, &value, sizeof(value));
+  }
+}
+
+inline void set_default_background(ICoreWebView2Controller *controller,
+                                   unsigned int rgb) {
+  ICoreWebView2Controller2 *controller2 = nullptr;
+  if (SUCCEEDED(controller->QueryInterface(
+          mswebview2::IID_ICoreWebView2Controller2,
+          reinterpret_cast<void **>(&controller2))) &&
+      controller2) {
+    COREWEBVIEW2_COLOR color{0xff, static_cast<BYTE>((rgb >> 16) & 0xff),
+                             static_cast<BYTE>((rgb >> 8) & 0xff),
+                             static_cast<BYTE>(rgb & 0xff)};
+    controller2->put_DefaultBackgroundColor(color);
+    controller2->Release();
+  }
+}
+
+// A window the page opened (new_window_hook): a top-level window with a controller of its own in
+// the main one's environment. It lives from create() until its native window is destroyed.
+class win32_edge_second_window
+    : public std::enable_shared_from_this<win32_edge_second_window> {
+public:
+  win32_edge_second_window(const new_window_t &options, bool debug,
+                           std::function<void()> on_gone)
+      : m_options(options), m_debug(debug), m_on_gone(on_gone) {}
+
+  virtual ~win32_edge_second_window() = default;
+  win32_edge_second_window(const win32_edge_second_window &other) = delete;
+  win32_edge_second_window &
+  operator=(const win32_edge_second_window &other) = delete;
+  win32_edge_second_window(win32_edge_second_window &&other) = delete;
+  win32_edge_second_window &
+  operator=(win32_edge_second_window &&other) = delete;
+
+  // Creates and shows the window at once; its browser view comes later (embed).
+  bool create(HWND opener) {
+    HINSTANCE instance = GetModuleHandle(nullptr);
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(WNDCLASSEX);
+    wc.hInstance = instance;
+    wc.lpszClassName = L"webview_second";
+    wc.hIcon = (HICON)LoadImage(instance, IDI_APPLICATION, IMAGE_ICON,
+                                GetSystemMetrics(SM_CXICON),
+                                GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR);
+    wc.lpfnWndProc = &window_proc;
+    RegisterClassExW(&wc);
+
+    if (m_options.has_background) {
+      m_background = CreateSolidBrush(RGB((m_options.background >> 16) & 0xff,
+                                          (m_options.background >> 8) & 0xff,
+                                          m_options.background & 0xff));
+    }
+    const bool framed = m_options.has_frame && m_options.frame_width > 0 &&
+                        m_options.frame_height > 0;
+    const bool activate = m_options.activate;
+    // Created maximized when it's shown without the focus: SW_SHOWMAXIMIZED takes it
+    const DWORD style = WS_OVERLAPPEDWINDOW |
+                        (m_options.maximized && !activate ? WS_MAXIMIZE : 0U);
+    CreateWindowExW(0, L"webview_second", widen_string(m_options.title).c_str(),
+                    style, framed ? m_options.frame_x : CW_USEDEFAULT,
+                    framed ? m_options.frame_y : CW_USEDEFAULT,
+                    framed ? m_options.frame_width : CW_USEDEFAULT,
+                    framed ? m_options.frame_height : CW_USEDEFAULT, nullptr,
+                    nullptr, instance, this);
+    if (!m_window) {
+      release_background();
+      return false;
+    }
+    m_self = shared_from_this();
+    if (m_options.on_created) {
+      m_options.on_created(m_window);
+    }
+    // Cloaked while it's shown and paints its background, as the early window is
+    set_window_cloaked(m_window, true);
+    if (activate) {
+      ShowWindow(m_window,
+                 m_options.maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
+    } else {
+      ShowWindow(m_window, SW_SHOWNA);
+      SetWindowPos(m_window, opener, 0, 0, 0, 0,
+                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    UpdateWindow(m_window);
+    set_window_cloaked(m_window, false);
+    return true;
+  }
+
+  // Creates the browser view and gives it to the page that asked. The asking script waits until
+  // the deferral completes.
+  void embed(ICoreWebView2Environment *environment,
+             ICoreWebView2NewWindowRequestedEventArgs *args) {
+    ICoreWebView2Deferral *deferral = nullptr;
+    if (FAILED(args->GetDeferral(&deferral)) || !deferral) {
+      args->put_Handled(TRUE);
+      destroy();
+      return;
+    }
+    args->AddRef();
+    auto self = shared_from_this();
+    auto answer = [args, deferral](ICoreWebView2 *webview) {
+      if (webview) {
+        args->put_NewWindow(webview);
+      }
+      args->put_Handled(TRUE);
+      deferral->Complete();
+      deferral->Release();
+      args->Release();
+    };
+    using handler_t = webview2_callback<
+        ICoreWebView2CreateCoreWebView2ControllerCompletedHandler, HRESULT,
+        ICoreWebView2Controller *>;
+    auto *handler = new handler_t(
+        mswebview2::
+            IID_ICoreWebView2CreateCoreWebView2ControllerCompletedHandler,
+        [self, answer](HRESULT res, ICoreWebView2Controller *controller) {
+          if (SUCCEEDED(res) && controller && !self->m_window) {
+            // The window went meanwhile
+            controller->Close();
+          }
+          const bool ready = SUCCEEDED(res) && controller && self->m_window &&
+                             self->set_up(controller);
+          answer(ready ? self->m_webview : nullptr);
+          if (!ready) {
+            self->destroy();
+          }
+          return S_OK;
+        });
+    auto res = environment->CreateCoreWebView2Controller(m_window, handler);
+    handler->Release();
+    if (FAILED(res)) {
+      answer(nullptr);
+      destroy();
+    }
+  }
+
+  // Closes the window now, its document not asked.
+  void destroy() {
+    if (m_window) {
+      DestroyWindow(m_window);
+    }
+  }
+
+private:
+  static constexpr UINT_PTR close_timer_id = 1;
+  static constexpr UINT close_wait_ms = 1000;
+  static constexpr UINT close_message = WM_APP;
+
+  static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp,
+                                      LPARAM lp) {
+    win32_edge_second_window *w{};
+    if (msg == WM_NCCREATE) {
+      auto *lpcs{reinterpret_cast<LPCREATESTRUCT>(lp)};
+      w = static_cast<win32_edge_second_window *>(lpcs->lpCreateParams);
+      w->m_window = hwnd;
+      SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(w));
+      enable_non_client_dpi_scaling_if_needed(hwnd);
+      apply_window_theme(hwnd);
+    } else {
+      w = reinterpret_cast<win32_edge_second_window *>(
+          GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+    return w ? w->on_message(msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
+  }
+
+  LRESULT on_message(UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_ERASEBKGND:
+      if (m_background) {
+        RECT r{};
+        GetClientRect(m_window, &r);
+        FillRect(reinterpret_cast<HDC>(wp), &r, m_background);
+        return 1;
+      }
+      break;
+    case WM_SIZE:
+      resize_webview();
+      return 0;
+    case WM_MOVE:
+      on_moved();
+      return 0;
+    case 0x02E0 /*WM_DPICHANGED*/: {
+      // The bounds Windows suggests, as the main window takes them
+      const auto *r = reinterpret_cast<const RECT *>(lp);
+      SetWindowPos(m_window, nullptr, r->left, r->top, r->right - r->left,
+                   r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+      on_moved();
+      return 0;
+    }
+    case WM_SETTINGCHANGE: {
+      const auto *area = reinterpret_cast<const wchar_t *>(lp);
+      if (area && lstrcmpW(area, L"ImmersiveColorSet") == 0) {
+        apply_window_theme(m_window);
+      }
+      return 0;
+    }
+    case WM_ACTIVATE:
+      if (LOWORD(wp) != WA_INACTIVE) {
+        focus();
+      }
+      return 0;
+    case WM_CLOSE:
+      ask_to_close();
+      return 0;
+    case WM_TIMER:
+      if (wp == close_timer_id) {
+        destroy();
+        return 0;
+      }
+      break;
+    case close_message:
+      destroy();
+      return 0;
+    case WM_DESTROY:
+      on_destroy();
+      return 0;
+    default:
+      break;
+    }
+    return DefWindowProcW(m_window, msg, wp, lp);
+  }
+
+  // The document closes itself, so its unload events run (a controller closed at once ends it
+  // without them); one that doesn't answer is closed by the timer.
+  void ask_to_close() {
+    const bool is_asked = m_closed_by_user;
+    m_closed_by_user = true;
+    if (!m_webview) {
+      destroy();
+      return;
+    }
+    if (!is_asked) {
+      SetTimer(m_window, close_timer_id, close_wait_ms, nullptr);
+      m_webview->ExecuteScript(L"window.close()", nullptr);
+    }
+  }
+
+  bool set_up(ICoreWebView2Controller *controller) {
+    ICoreWebView2 *webview = nullptr;
+    ICoreWebView2Settings *settings = nullptr;
+    if (FAILED(controller->get_CoreWebView2(&webview)) || !webview) {
+      return false;
+    }
+    controller->AddRef();
+    m_controller = controller;
+    m_webview = webview;
+    if (FAILED(webview->get_Settings(&settings)) || !settings) {
+      return false;
+    }
+    settings->put_AreDevToolsEnabled(m_debug ? TRUE : FALSE);
+    settings->put_IsStatusBarEnabled(FALSE);
+    // Nothing listens to this document's messages
+    settings->put_IsWebMessageEnabled(FALSE);
+    settings->Release();
+    if (m_options.has_background) {
+      set_default_background(controller, m_options.background);
+    }
+
+    ::EventRegistrationToken token;
+    std::weak_ptr<win32_edge_second_window> weak = shared_from_this();
+    auto *close_requested =
+        new webview2_callback<ICoreWebView2WindowCloseRequestedEventHandler,
+                              ICoreWebView2 *, IUnknown *>(
+            mswebview2::IID_ICoreWebView2WindowCloseRequestedEventHandler,
+            [weak](ICoreWebView2 *, IUnknown *) {
+              // Posted: the controller isn't closed inside its own event
+              auto self = weak.lock();
+              if (self && self->m_window) {
+                PostMessageW(self->m_window, close_message, 0, 0);
+              }
+              return S_OK;
+            });
+    webview->add_WindowCloseRequested(close_requested, &token);
+    close_requested->Release();
+    auto *title_changed =
+        new webview2_callback<ICoreWebView2DocumentTitleChangedEventHandler,
+                              ICoreWebView2 *, IUnknown *>(
+            mswebview2::IID_ICoreWebView2DocumentTitleChangedEventHandler,
+            [weak](ICoreWebView2 *sender, IUnknown *) {
+              auto self = weak.lock();
+              LPWSTR title = nullptr;
+              if (self && self->m_window &&
+                  SUCCEEDED(sender->get_DocumentTitle(&title)) && title) {
+                if (*title) {
+                  SetWindowTextW(self->m_window, title);
+                }
+                CoTaskMemFree(title);
+              }
+              return S_OK;
+            });
+    webview->add_DocumentTitleChanged(title_changed, &token);
+    title_changed->Release();
+    auto *permission_requested =
+        new webview2_callback<ICoreWebView2PermissionRequestedEventHandler,
+                              ICoreWebView2 *,
+                              ICoreWebView2PermissionRequestedEventArgs *>(
+            mswebview2::IID_ICoreWebView2PermissionRequestedEventHandler,
+            [](ICoreWebView2 *,
+               ICoreWebView2PermissionRequestedEventArgs *args) {
+              COREWEBVIEW2_PERMISSION_KIND kind;
+              args->get_PermissionKind(&kind);
+              if (kind == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ) {
+                args->put_State(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
+              }
+              return S_OK;
+            });
+    webview->add_PermissionRequested(permission_requested, &token);
+    permission_requested->Release();
+
+    resize_webview();
+    controller->put_IsVisible(TRUE);
+    if (GetActiveWindow() == m_window) {
+      focus();
+    }
+    return true;
+  }
+
+  void resize_webview() {
+    RECT bounds{};
+    if (m_controller && !IsIconic(m_window) &&
+        GetClientRect(m_window, &bounds)) {
+      m_controller->put_Bounds(bounds);
+    }
+  }
+
+  void on_moved() {
+    if (m_controller) {
+      m_controller->NotifyParentWindowPositionChanged();
+    }
+  }
+
+  void focus() {
+    if (m_controller) {
+      m_controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+    }
+  }
+
+  void release_background() {
+    if (m_background) {
+      DeleteObject(m_background);
+      m_background = nullptr;
+    }
+  }
+
+  void on_destroy() {
+    auto self = std::move(m_self);
+    KillTimer(m_window, close_timer_id);
+    if (m_options.on_closed) {
+      m_options.on_closed(m_closed_by_user);
+    }
+    if (m_controller) {
+      m_controller->Close();
+      m_controller->Release();
+      m_controller = nullptr;
+    }
+    if (m_webview) {
+      m_webview->Release();
+      m_webview = nullptr;
+    }
+    SetWindowLongPtrW(m_window, GWLP_USERDATA, 0);
+    m_window = nullptr;
+    release_background();
+    m_on_gone();
+  }
+
+  new_window_t m_options;
+  bool m_debug{};
+  std::function<void()> m_on_gone;
+  // Held while the native window exists
+  std::shared_ptr<win32_edge_second_window> m_self;
+  HWND m_window{};
+  HBRUSH m_background{};
+  ICoreWebView2Controller *m_controller{};
+  ICoreWebView2 *m_webview{};
+  bool m_closed_by_user{};
+};
+
 class win32_edge_engine : public engine_base {
 public:
   win32_edge_engine(bool debug, void *window) : engine_base{!window} {
@@ -330,6 +774,7 @@ public:
   }
 
   virtual ~win32_edge_engine() {
+    close_second_windows();
     if (m_com_handler) {
       m_com_handler->Release();
       m_com_handler = nullptr;
@@ -585,6 +1030,7 @@ private:
           DestroyWindow(hwnd);
           break;
         case WM_DESTROY:
+          w->close_second_windows();
           w->m_window = nullptr;
           SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
           w->on_window_destroyed();
@@ -659,7 +1105,7 @@ private:
         // Shown now, as the app will look, while WebView2 starts (embed). Cloaked while it's shown
         // and paints its background: Windows' open animation would otherwise fade in the window's
         // unpainted (white) surface
-        set_cloaked(m_window, true);
+        set_window_cloaked(m_window, true);
         if (!early.title.empty()) {
           SetWindowTextW(m_window, widen_string(early.title).c_str());
         }
@@ -676,7 +1122,7 @@ private:
         } else {
           window_show();
         }
-        set_cloaked(m_window, false);
+        set_window_cloaked(m_window, false);
       }
     } else {
       m_window = IsWindow(static_cast<HWND>(window))
@@ -867,18 +1313,10 @@ private:
     // The early window's background is WebView2's too until the page paints: no white between
     const auto &early = early_window();
     if (owns_window() && early.show && early.has_background) {
-      ICoreWebView2Controller2 *controller2 = nullptr;
-      if (SUCCEEDED(m_controller->QueryInterface(
-              mswebview2::IID_ICoreWebView2Controller2,
-              reinterpret_cast<void **>(&controller2))) &&
-          controller2) {
-        COREWEBVIEW2_COLOR color{
-            0xff, static_cast<BYTE>((early.background >> 16) & 0xff),
-            static_cast<BYTE>((early.background >> 8) & 0xff),
-            static_cast<BYTE>(early.background & 0xff)};
-        controller2->put_DefaultBackgroundColor(color);
-        controller2->Release();
-      }
+      set_default_background(m_controller, early.background);
+    }
+    if (new_window_hook()) {
+      listen_for_new_windows(debug);
     }
     resize_webview();
     m_controller->put_IsVisible(TRUE);
@@ -890,11 +1328,60 @@ private:
     return {};
   }
 
-  static void set_cloaked(HWND window, bool cloaked) {
-    static native_library dwmapi{L"dwmapi.dll"};
-    if (auto fn = dwmapi.get(dwmapi_symbols::DwmSetWindowAttribute)) {
-      BOOL value{cloaked ? TRUE : FALSE};
-      fn(window, dwmapi_symbols::DWMWA_CLOAK, &value, sizeof(value));
+  void listen_for_new_windows(bool debug) {
+    auto *handler =
+        new webview2_callback<ICoreWebView2NewWindowRequestedEventHandler,
+                              ICoreWebView2 *,
+                              ICoreWebView2NewWindowRequestedEventArgs *>(
+            mswebview2::IID_ICoreWebView2NewWindowRequestedEventHandler,
+            [this, debug](ICoreWebView2 *,
+                          ICoreWebView2NewWindowRequestedEventArgs *args) {
+              on_new_window_requested(args, debug);
+              return S_OK;
+            });
+    ::EventRegistrationToken token;
+    m_webview->add_NewWindowRequested(handler, &token);
+    handler->Release();
+  }
+
+  void on_new_window_requested(ICoreWebView2NewWindowRequestedEventArgs *args,
+                               bool debug) {
+    const auto &hook = new_window_hook();
+    LPWSTR uri = nullptr;
+    if (!hook || FAILED(args->get_Uri(&uri)) || !uri) {
+      return;
+    }
+    new_window_t options;
+    const auto action = hook(narrow_string(uri), options);
+    CoTaskMemFree(uri);
+    if (action == new_window_action::platform_default) {
+      return;
+    }
+    auto *environment = m_com_handler ? m_com_handler->environment() : nullptr;
+    if (action == new_window_action::refuse || !environment) {
+      args->put_Handled(TRUE);
+      return;
+    }
+    auto id = ++m_last_second_window;
+    auto second =
+        std::make_shared<win32_edge_second_window>(options, debug, [this, id] {
+          m_second_windows.remove_if(
+              [id](const second_window_t &s) { return s.first == id; });
+        });
+    m_second_windows.emplace_back(id, second);
+    if (!second->create(m_window)) {
+      m_second_windows.pop_back();
+      args->put_Handled(TRUE);
+      return;
+    }
+    second->embed(environment, args);
+  }
+
+  // They go with the webview's own window.
+  void close_second_windows() {
+    const auto windows = m_second_windows;
+    for (const auto &second : windows) {
+      second.second->destroy();
     }
   }
 
@@ -994,6 +1481,10 @@ private:
   mswebview2::loader m_webview2_loader;
   int m_dpi{};
   bool m_is_window_shown{};
+  using second_window_t =
+      std::pair<unsigned int, std::shared_ptr<win32_edge_second_window>>;
+  std::list<second_window_t> m_second_windows;
+  unsigned int m_last_second_window{};
 };
 
 } // namespace detail

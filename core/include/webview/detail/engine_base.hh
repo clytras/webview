@@ -98,6 +98,58 @@ inline early_window_t &early_window() {
   return options;
 }
 
+// A hook the embedding app may set before it creates a webview, for a page that opens a second
+// window (`window.open`). It's called on the UI thread with the address asked for, and answers with
+// what happens; for `open` it also fills in the window's look and place. The window is a native
+// top-level one with a browser view of the same engine that keeps the link between the two
+// documents (`window.open`'s result and `window.opener`), so the page can draw into it.
+// With the hook unset nothing changes: each platform does what it does on its own (Windows opens
+// WebView2's own popup window, macOS and Linux open nothing and window.open returns null).
+//
+// The second window:
+// - has the main one's settings (the developer tools, the clipboard, on Windows no status bar), and
+//   none of its bindings or init scripts;
+// - has no owner window: it's minimized, restored and raised on its own, and the webview's own window
+//   in none of these with it. Its title follows its document's;
+// - opens without a click too (macOS: javaScriptCanOpenWindowsAutomatically; Linux: the setting of
+//   the same name; both are set only with the hook);
+// - never ends the run loop. It goes when its document closes it (`window.close()`), when the user
+//   closes it (the document is asked to close first, so its unload events run, and the window goes a
+//   second later at most), and with the webview's own window.
+enum class new_window_action {
+  platform_default, // as without the hook
+  // No window: window.open returns null (WebView2 may return one that's never shown instead)
+  refuse,
+  open // the window described in new_window_t
+};
+struct new_window_t {
+  std::string title; // until the document has one
+  bool has_background{};
+  unsigned int background{}; // 0xRRGGBB, painted until the document paints
+  // The frame, in the units of early_window's. Without it, the platform's default
+  bool has_frame{};
+  bool has_position{true};
+  int frame_x{};
+  int frame_y{};
+  int frame_width{};
+  int frame_height{};
+  bool maximized{};
+  // False: shown without taking the focus, behind the webview's own window
+  bool activate{true};
+  // The native window (HWND, NSWindow*, GtkWidget*), created and not shown yet
+  std::function<void(void *window)> on_created;
+  // Called once when the window goes, whatever closed it. `by_user`: the user closed this window,
+  // rather than its document, the page that opened it or the end of the webview's own window. The
+  // native window is still valid
+  std::function<void(bool by_user)> on_closed;
+};
+using new_window_hook_t = std::function<new_window_action(
+    const std::string &url, new_window_t &window)>;
+inline new_window_hook_t &new_window_hook() {
+  static new_window_hook_t hook;
+  return hook;
+}
+
 namespace detail {
 
 class engine_base {
