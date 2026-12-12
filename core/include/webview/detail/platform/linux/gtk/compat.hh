@@ -72,6 +72,21 @@ public:
 #endif
   }
 
+  static bool is_wayland(GtkWidget *widget) {
+    return g_strcmp0(G_OBJECT_TYPE_NAME(gtk_widget_get_display(widget)),
+                     "GdkWaylandDisplay") == 0;
+  }
+
+  // Raises a window of the app and gives it the focus. A window manager honours this only with a
+  // recent time. GTK asks an X11 server for it; on Wayland it's the monotonic clock's, which is what
+  // the input events' times are there.
+  static void window_activate(GtkWindow *window) {
+    const auto now = is_wayland(GTK_WIDGET(window))
+                         ? static_cast<guint32>(g_get_monotonic_time() / 1000)
+                         : static_cast<guint32>(GDK_CURRENT_TIME);
+    gtk_window_present_with_time(window, now);
+  }
+
   static void window_set_child(GtkWindow *window, GtkWidget *widget) {
 #if GTK_MAJOR_VERSION >= 4
     gtk_window_set_child(window, widget);
